@@ -17,12 +17,12 @@ model = PPO.load("civ_warrior_model")
 # 3. Run multiple games (episodes)
 for episode in range(5):
     obs, info = env.reset()
-    done = False
+    # done = False
     score = 0
     
     print(f"Starting Episode {episode + 1}")
     
-    while not done:
+    for _ in range(100):
         # Use the model to predict the best action based on current observation
         # deterministic=True ensures the agent picks the best move, not a random one
         action, _states = model.predict(obs, deterministic=True)
@@ -31,11 +31,12 @@ for episode in range(5):
         score += reward
         
         # Slow down the simulation so you can actually see the movement
-        time.sleep(0.5) 
+        time.sleep(0.05) 
         
         if terminated or truncated:
             print(f"Episode Finished. Total Reward: {score:.2f}")
             done = True
             time.sleep(1) # Pause before the next game
+            break
 
 env.close()

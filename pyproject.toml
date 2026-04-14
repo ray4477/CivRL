@@ -10,4 +10,6 @@ dependencies = [
     "numpy>=2.4.4",
     "pygame>=2.6.1",
     "stable-baselines3>=2.8.0",
+    "torch>=2.2.0",
+    "pyyaml>=6.0",
 ]

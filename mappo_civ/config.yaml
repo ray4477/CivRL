@@ -1,0 +1,36 @@
+# ── Scenario ────────────────────────────────────────────────────────────────
+# Change team_a / team_b to test different matchups:
+#   2v2  →  team_a: 2, team_b: 2
+#   3v2  →  team_a: 3, team_b: 2
+#   3v3  →  team_a: 3, team_b: 3
+scenario:
+  team_a: 2        # units on team A (indices 0 .. team_a-1)
+  team_b: 2        # units on team B (indices team_a .. team_a+team_b-1)
+  map_size: 5      # hex grid radius
+  max_steps: 400   # episode truncation
+
+# ── Training ────────────────────────────────────────────────────────────────
+training:
+  total_timesteps: 1_000_000
+  n_steps: 4096      # rollout length before each PPO update
+  n_epochs: 10       # gradient epochs per rollout
+  batch_size: 256    # minibatch size within each epoch
+  learning_rate: 0.0003
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2
+  ent_coef: 0.02     # entropy bonus coefficient
+  vf_coef: 0.5       # critic loss coefficient
+  max_grad_norm: 0.5
+  use_team_reward: false   # true → winning unit's reward shared to whole team
+
+# ── Network architecture ─────────────────────────────────────────────────────
+network:
+  actor_hidden: [256, 256]   # takes local obs  (10 floats)
+  critic_hidden: [256, 256]  # takes global state (5 * n_units floats)
+
+# ── Logging / checkpointing ──────────────────────────────────────────────────
+logging:
+  log_interval: 20          # episodes between console prints
+  save_interval: 50_000     # timesteps between model saves
+  model_dir: "checkpoints"

@@ -3,6 +3,7 @@ from gymnasium import spaces
 import numpy as np
 import pygame
 import math
+from terrain import MapManager
 class CivCombatEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": 15}
 
@@ -14,9 +15,9 @@ class CivCombatEnv(gym.Env):
         # Action Space: 0-5 Move, 6-11 Attack, 12 Wait
         self.action_space = spaces.Discrete(13)
         
-        # Observation: [Rel_Q, Rel_R, Agent_HP, Enemy_HP]
+        # Observation: [Rel_Q, Rel_R, Agent_HP, Enemy_HP, 6 surrounding terrain types]
         self.observation_space = spaces.Box(
-            low=-1.0, high=1.0, shape=(4,), dtype=np.float32
+            low=-1.0, high=1.0, shape=(10,), dtype=np.float32
         )
 
         # Pygame Setup
@@ -24,6 +25,9 @@ class CivCombatEnv(gym.Env):
         self.hex_radius = 30
         self.window = None
         self.clock = None
+        
+        # Terrain System
+        self.terrain = MapManager(size)
 
     def _get_dist(self, p1, p2):
         return (abs(p1[0] - p2[0]) + 
@@ -33,7 +37,20 @@ class CivCombatEnv(gym.Env):
     def _get_obs(self):
         rel_q = (self.enemy_pos[0] - self.agent_pos[0]) / (self.size * 2)
         rel_r = (self.enemy_pos[1] - self.agent_pos[1]) / (self.size * 2)
-        return np.array([rel_q, rel_r, self.agent_hp/100.0, self.enemy_hp/100.0], dtype=np.float32)
+        
+        # Get terrain for 6 surrounding hexes
+        directions = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]]
+        terrain_obs = []
+        for direction in directions:
+            check_pos = self.agent_pos + np.array(direction)
+            # Normalize terrain: FLAT=0 -> -0.5, HILL=1 -> 0, MOUNTAIN=2 -> 0.5
+            terrain_val = (self.terrain.get_terrain(check_pos) - 1) / 2.0
+            # Mark mountains as impassable with extreme value
+            if not self.terrain.is_passable(check_pos):
+                terrain_val = 1.0
+            terrain_obs.append(terrain_val)
+        
+        return np.array([rel_q, rel_r, self.agent_hp/100.0, self.enemy_hp/100.0] + terrain_obs, dtype=np.float32)
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -44,7 +61,7 @@ class CivCombatEnv(gym.Env):
             while True:
                 q = self.np_random.integers(-self.size, self.size + 1)
                 r = self.np_random.integers(-self.size, self.size + 1)
-                if abs(q + r) <= self.size:
+                if abs(q + r) <= self.size and self.terrain.is_passable([q, r]):
                     return np.array([q, r])
 
         self.agent_pos = get_random_hex()
@@ -69,23 +86,28 @@ class CivCombatEnv(gym.Env):
         if 0 <= action <= 5:
             move = np.array(directions[action])
             new_pos = self.agent_pos + move
-            if abs(new_pos[0] + new_pos[1]) <= self.size and max(abs(new_pos)) <= self.size:
+            if abs(new_pos[0] + new_pos[1]) <= self.size and max(abs(new_pos)) <= self.size and self.terrain.is_passable(new_pos):
                 self.agent_pos = new_pos
                 print(f"Turn {self.current_step}: MOVED {dir_names[action]} to {self.agent_pos}")
             else:
-                print(f"Turn {self.current_step}: ATTEMPTED INVALID MOVE {dir_names[action]}")
+                print(f"Turn {self.current_step}: ATTEMPTED INVALID MOVE {dir_names[action]} (blocked by terrain)")
+                reward -= 0.3
 
         # 2. Handle Attack (Actions 6-11)
         elif 6 <= action <= 11:
             target_hex = self.agent_pos + np.array(directions[action-6])
             if np.array_equal(target_hex, self.enemy_pos):
-                dmg = 30 * math.exp(0.04 * 0) * self.np_random.uniform(0.8, 1.2)
+                # Apply terrain defensive bonus
+                defense_mult = self.terrain.get_combat_multiplier(self.enemy_pos)
+                dmg = 30 * math.exp(0.04 * 0) * self.np_random.uniform(0.8, 1.2) * defense_mult
                 self.enemy_hp -= dmg
                 reward += (dmg / 5.0)
-                print(f"Turn {self.current_step}: ATTACKED Enemy! Dealt {int(dmg)} damage. (Enemy HP: {int(self.enemy_hp)})")
+                terrain_info = f" (defended by terrain)" if defense_mult < 1.0 else ""
+                print(f"Turn {self.current_step}: ATTACKED Enemy! Dealt {int(dmg)} damage{terrain_info}. (Enemy HP: {int(self.enemy_hp)})")
             else:
                 print(f"Turn {self.current_step}: ATTACKED EMPTY HEX at {target_hex}")
-
+                # penalize attacking empty hex
+                reward -= 1.0
         # 3. Handle Wait (Action 12)
         elif action == 12:
             print(f"Turn {self.current_step}: WAITED/FORTIFIED")
@@ -128,7 +150,9 @@ class CivCombatEnv(gym.Env):
             for r in range(-self.size, self.size + 1):
                 if abs(q + r) <= self.size:
                     center = self._hex_to_pixel(q, r)
-                    color = (100, 100, 100)
+                    # Get terrain color
+                    terrain_type = self.terrain.get_terrain([q, r])
+                    color = self.terrain.get_color(terrain_type)
                     
                     if np.array_equal([q, r], self.agent_pos): color = (50, 50, 255)
                     if np.array_equal([q, r], self.enemy_pos): color = (255, 50, 50)
