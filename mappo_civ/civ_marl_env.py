@@ -12,7 +12,7 @@ Global state layout (5 * n_units floats):
 Observation (10 floats, same as single-agent):
     [rel_q, rel_r, my_hp, nearest_enemy_hp, terrain×6]
 """
-
+import logging
 import sys
 import os
 import math
@@ -25,6 +25,7 @@ from gymnasium import spaces
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'single_agent'))
 from terrain import MapManager
 
+logging.basicConfig(level=logging.INFO)
 
 class CivMARLEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": 6}
@@ -209,10 +210,10 @@ class CivMARLEnv(gym.Env):
             if in_bounds and passable and not_blocked:
                 self.pos[cu] = new_pos
                 me = new_pos
-                print(f"Step {self.current_step} [{self.unit_labels[cu]}]: MOVED {dir_names[action]} to {me}")
+                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: MOVED {dir_names[action]} to {me}")
             else:
                 reward -= 0.3
-                print(f"Step {self.current_step} [{self.unit_labels[cu]}]: INVALID MOVE {dir_names[action]}")
+                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: INVALID MOVE {dir_names[action]}")
 
         # Attack (6-11)
         elif 6 <= action <= 11:
@@ -224,21 +225,25 @@ class CivMARLEnv(gym.Env):
                     dmg = 30 * self.np_random.uniform(0.8, 1.2) * def_mult
                     self.hp[ei] -= dmg
                     reward += dmg / 5.0
-                    print(f"Step {self.current_step} [{self.unit_labels[cu]}]: "
+                    logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: "
                           f"HIT {self.unit_labels[ei]} for {int(dmg)} (HP:{int(self.hp[ei])})")
                     if self.hp[ei] <= 0:
                         self.alive[ei] = False
-                        print(f"  *** {self.unit_labels[ei]} eliminated! ***")
+                        logging.info(f"  *** {self.unit_labels[ei]} eliminated! ***")
                     hit = True
                     break
             if not hit:
                 reward -= 1.0
-                print(f"Step {self.current_step} [{self.unit_labels[cu]}]: ATTACKED EMPTY HEX")
+                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: ATTACKED EMPTY HEX")
 
         # Wait (12)
         elif action == 12:
-            print(f"Step {self.current_step} [{self.unit_labels[cu]}]: WAITED")
-
+            logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: WAITED")
+            # Heal
+            old_hp = self.hp[cu]
+            self.hp[cu] = min(self.hp[cu] + 5.0, 100.0)  # Cap at 100 HP
+            actual_heal = self.hp[cu] - old_hp
+            logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: HEALED for {actual_heal:.1f} (HP:{int(self.hp[cu])})")
         # Distance shaping toward nearest living enemy
         nearest_after = self._nearest_enemy(cu)
         if nearest_after is not None and nearest_before is not None:
@@ -256,7 +261,7 @@ class CivMARLEnv(gym.Env):
         if terminated:
             reward += 10.0
             winner = "Team A" if self._team(cu) == 0 else "Team B"
-            print(f"\n*** {winner} WINS (step {self.current_step}) ***")
+            logging.info(f"\n*** {winner} WINS (step {self.current_step}) ***")
 
         truncated = self.current_step >= self.max_steps
 
