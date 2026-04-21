@@ -22,8 +22,7 @@ import torch
 import yaml
 
 from civ_marl_env import CivMARLEnv
-from networks import ActorNet, CriticNet
-from trainer import MAPPOTrainer
+from networks import ActorNet
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -89,8 +88,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config",       default=os.path.join(HERE, "config.yaml"))
     parser.add_argument("--model",        default=os.path.join(HERE, "checkpoints", "latest.pt"))
-    parser.add_argument("--episodes",     type=int,   default=5)
-    parser.add_argument("--delay",        type=float, default=0.15,
+    parser.add_argument("--episodes",     type=int,   default=1)
+    parser.add_argument("--delay",        type=float, default=0.30,
                         help="Seconds between steps in auto-play mode")
     parser.add_argument("--step",         action="store_true",
                         help="Step-by-step mode: press Space/→ to advance")
@@ -112,18 +111,23 @@ def main():
         render_mode="human",
     )
     obs_dim    = env.observation_space.shape[0]
-    global_dim = env.global_state_dim
+    action_dim = env.action_space.n
 
-    actor  = ActorNet(obs_dim=obs_dim, action_dim=10, hidden=net["actor_hidden"]).to(device)
-    critic = CriticNet(global_state_dim=global_dim, hidden=net["critic_hidden"]).to(device)
+    def load_actor(key: str) -> ActorNet:
+        net_obj = ActorNet(obs_dim=obs_dim, action_dim=action_dim, hidden=net["actor_hidden"]).to(device)
+        ckpt = torch.load(args.model, map_location=device)
+        net_obj.load_state_dict(ckpt[key])
+        net_obj.eval()
+        return net_obj
 
-    trainer = MAPPOTrainer(actor=actor, critic=critic, device=device)
-    trainer.load(args.model)
-    actor.eval()
+    actor_a = load_actor("actor_a")
+    actor_b = load_actor("actor_b")
 
     wins  = [0, 0]
     draws = 0
     quit_early = False
+
+
 
     for ep in range(args.episodes):
         if quit_early:
@@ -142,7 +146,8 @@ def main():
             if skip_episode or quit_early:
                 break
 
-            cu = env.current_unit
+            cu    = env.current_unit
+            actor = actor_a if env._team(cu) == 0 else actor_b
 
             # ── Pick action ──────────────────────────────────────────────────
             with torch.no_grad():
@@ -159,6 +164,9 @@ def main():
             team_reward[env._team(cu)] += reward
 
             print(step_info)
+            #temporrary press enter to continue
+            if step_num == 0:
+                input("Press Enter to continue...")
 
             # ── Pause / advance ───────────────────────────────────────────────
             if args.step:
@@ -204,6 +212,8 @@ def main():
                     time.sleep(1.5)
                 break
 
+    input("Press Enter to continue...")
+
     print(f"\n{'='*55}")
     print(f"Results over {args.episodes} episodes:")
     print(f"  Team A wins : {wins[0]}")
@@ -212,6 +222,7 @@ def main():
     print(f"{'='*55}")
 
     env.close()
+
 
 
 if __name__ == "__main__":

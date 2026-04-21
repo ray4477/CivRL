@@ -220,7 +220,7 @@ class CivMARLEnv(gym.Env):
             self.pos.append(p)
 
         obs = self._get_obs(self.current_unit)
-        return obs, {"current_unit": self.current_unit, "global_state": self.get_global_state()}
+        return obs, {"current_unit": self.current_unit, "acting_team": self._team(self.current_unit), "global_state": self.get_global_state(), "winner": None}
 
     def step(self, action: int):
         cu = self.current_unit
@@ -286,26 +286,30 @@ class CivMARLEnv(gym.Env):
             if self.hp[cu] > UNIT_STATS[ut].max_hp:
                 self.hp[cu] = UNIT_STATS[ut].max_hp
 
-        # ── Distance shaping toward nearest living enemy ───────────────────────
-        # Recompute slots after potential position change
-        slots_after   = self._enemy_slots(cu)
-        nearest_after = slots_after[0]
-        if nearest_before is not None and nearest_after is not None:
-            new_dist = mech.hex_distance(self.pos[cu], self.pos[nearest_after[0]])
-            if new_dist < old_dist:
-                reward += 0.1
-            elif new_dist > old_dist:
-                reward -= 0.1
+        # ── Potential-based distance shaping ──────────────────────────────────
+        # Φ(s) = -dist/map_size when outside attack range, else 0.
+        # reward += γ*Φ(s') - Φ(s) guarantees no change to optimal policy.
+        # Shaping goes to zero once the unit is in range so it stops
+        # incentivising further closing (prevents circling past optimal range).
+        # slots_after   = self._enemy_slots(cu)
+        # nearest_after = slots_after[0]
+        # if nearest_before is not None and nearest_after is not None:
+        #     max_range = UNIT_STATS[ut].max_range
+        #     new_dist  = mech.hex_distance(self.pos[cu], self.pos[nearest_after[0]])
+        #     phi_before = (-old_dist / self.size) if old_dist > max_range else 0.0
+        #     phi_after  = (-new_dist / self.size) if new_dist > max_range else 0.0
+        #     reward    += 0.99 * phi_after - phi_before
 
         # ── Termination ───────────────────────────────────────────────────────
         a_alive = any(self.alive[i] for i in range(self.team_a))
         b_alive = any(self.alive[i] for i in range(self.team_a, self.n_units))
         terminated = not a_alive or not b_alive
 
+        winning_team = None
         if terminated:
             reward += 10.0
-            winner = "Team A" if self._team(cu) == 0 else "Team B"
-            logging.info(f"\n*** {winner} WINS (step {self.current_step}) ***")
+            winning_team = self._team(cu)
+            logging.info(f"\n*** {'Team A' if winning_team == 0 else 'Team B'} WINS (step {self.current_step}) ***")
 
         truncated = self.current_step >= self.max_steps
 
@@ -316,7 +320,12 @@ class CivMARLEnv(gym.Env):
         self.current_unit = next_unit if next_unit is not None else cu
 
         obs  = self._get_obs(self.current_unit)
-        info = {"current_unit": self.current_unit, "global_state": self.get_global_state()}
+        info = {
+            "current_unit": self.current_unit,
+            "acting_team": self._team(cu),
+            "global_state": self.get_global_state(),
+            "winner": winning_team,
+        }
         return obs, float(reward), terminated, truncated, info
 
     # ── Rendering ─────────────────────────────────────────────────────────────

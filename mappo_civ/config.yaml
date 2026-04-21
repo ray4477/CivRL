@@ -25,7 +25,7 @@ training:
   gamma: 0.99
   gae_lambda: 0.95
   clip_range: 0.2
-  ent_coef: 0.02     # entropy bonus coefficient
+  ent_coef: 0.05     # entropy bonus coefficient
   vf_coef: 0.5       # critic loss coefficient
   max_grad_norm: 0.5
   use_team_reward: false   # true → winning unit's reward shared to whole team
