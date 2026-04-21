@@ -1,17 +1,30 @@
 """
 Generalised NvM hex-combat environment for MAPPO.
 
-Supports any team_a vs team_b configuration. Adds get_global_state() which
-the MAPPO critic uses during training; actors still receive the same 10-float
-ego-centric observation as the single-agent env so weights can bootstrap.
+RL concerns handled here: observations, rewards, episode flow, action dispatch.
+Game mechanics (movement rules, LOS, attack range, damage) live in civ_mechanics.py.
 
-Global state layout (5 * n_units floats):
-    For each unit i in order: [q/size, r/size, hp/100, alive]   (4 floats)
-    Then a one-hot over n_units for the currently acting unit    (n_units floats)
+Observation (35 floats):
+    [my_hp, my_unit_type,                               # 2
+     e0: rel_q, rel_r, hp, unit_type, in_range,         # 5  ← nearest enemy
+     e1: rel_q, rel_r, hp, unit_type, in_range,         # 5  ← 2nd nearest (zero if absent)
+     e2: rel_q, rel_r, hp, unit_type, in_range,         # 5  ← 3rd nearest
+     terrain ring-1 ×6,                                 # 6  ← always visible
+     terrain ring-2 ×12]                                # 12 ← LOS-filtered
 
-Observation (10 floats, same as single-agent):
-    [rel_q, rel_r, my_hp, nearest_enemy_hp, terrain×6]
+Action space (10):
+    0-5  move in 6 directions
+    6    attack enemy slot 0  (nearest)
+    7    attack enemy slot 1  (2nd nearest)
+    8    attack enemy slot 2  (3rd nearest)
+    9    wait
+
+Global state (6*n_units + n_units floats) — MAPPO critic only:
+    Per unit: [q/size, r/size, hp/max_hp, alive, unit_type_norm, on_current_team]
+    Then: one-hot for the currently acting unit
 """
+from __future__ import annotations
+
 import logging
 import sys
 import os
@@ -25,130 +38,154 @@ from gymnasium import spaces
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'single_agent'))
 from terrain import MapManager
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+import civ_mechanics as mech
+from civ_mechanics import UnitType, UNIT_STATS, MAX_ENEMIES
+
 logging.basicConfig(level=logging.INFO)
+
+# Observation layout constants
+_N_SELF_FEATS   = 2                    # my_hp, my_unit_type
+_N_ENEMY_FEATS  = 5                    # rel_q, rel_r, hp, unit_type, in_range
+_N_TERRAIN      = 18                   # 6 ring-1 + 12 ring-2
+OBS_DIM         = _N_SELF_FEATS + MAX_ENEMIES * _N_ENEMY_FEATS + _N_TERRAIN  # 35
+ACTION_DIM      = 10                   # 6 move + 3 attack-slot + 1 wait
+GLOBAL_PER_UNIT = 6
+
 
 class CivMARLEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": 6}
 
-    # Two shades per team so individual units are visually distinct
     TEAM_COLORS = [
-        [(30,  30, 200), (80, 130, 255)],
-        [(200, 30,  30), (255, 100,  80)],
+        [(30,  30, 200), (80, 130, 255), (30, 80, 180)],
+        [(200, 30,  30), (255, 100,  80), (180, 50, 30)],
     ]
+    TYPE_MARKERS = {UnitType.WARRIOR: "W", UnitType.ARCHER: "A"}
 
-    def __init__(self, team_a=2, team_b=2, map_size=5, max_steps=400, render_mode=None):
+    def __init__(
+        self,
+        team_a: list[str | UnitType],
+        team_b: list[str | UnitType],
+        map_size:    int = 5,
+        max_steps:   int = 400,
+        render_mode: str | None = None,
+    ):
         super().__init__()
-        self.team_a = team_a
-        self.team_b = team_b
-        self.n_units = team_a + team_b
-        self.size = map_size
-        self.max_steps = max_steps
+
+        types_a = [mech.parse_unit_type(u) if isinstance(u, str) else UnitType(u) for u in team_a]
+        types_b = [mech.parse_unit_type(u) if isinstance(u, str) else UnitType(u) for u in team_b]
+
+        self.unit_types: list[UnitType] = types_a + types_b
+        self.team_a     = len(types_a)
+        self.team_b     = len(types_b)
+        self.n_units    = self.team_a + self.team_b
+        self.size       = map_size
+        self.max_steps  = max_steps
         self.render_mode = render_mode
 
-        # Labels: A0 A1 … B0 B1 …
         self.unit_labels = (
-            [f"A{i}" for i in range(team_a)] +
-            [f"B{i}" for i in range(team_b)]
+            [f"A{i}-{self.TYPE_MARKERS[t]}" for i, t in enumerate(types_a)] +
+            [f"B{i}-{self.TYPE_MARKERS[t]}" for i, t in enumerate(types_b)]
         )
 
-        # Observation: same 10-float ego-centric format as single-agent env
-        self.observation_space = spaces.Box(low=-1.0, high=1.0, shape=(10,), dtype=np.float32)
-        self.action_space = spaces.Discrete(13)
+        self.observation_space = spaces.Box(low=-1.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32)
+        self.action_space      = spaces.Discrete(ACTION_DIM)
 
-        self.global_state_dim = 5 * self.n_units   # 4 per unit + n_units one-hot
+        self.global_state_dim = GLOBAL_PER_UNIT * self.n_units + self.n_units
 
-        # Pygame
         self.screen_size = 600
-        self.hex_radius = 25
+        self.hex_radius  = 25
         self.window = None
-        self.clock = None
+        self.clock  = None
 
-        # Game state (set in reset)
-        self.pos = [None] * self.n_units
-        self.hp = [100.0] * self.n_units
-        self.alive = [True] * self.n_units
+        self.pos          = [None] * self.n_units
+        self.hp           = [UNIT_STATS[t].max_hp for t in self.unit_types]
+        self.alive        = [True] * self.n_units
         self.current_unit = 0
         self.current_step = 0
-        self.terrain = MapManager(self.size)
+        self.terrain      = MapManager(self.size)
 
-    # ── Helpers ──────────────────────────────────────────────────────────────
+    # ── Team / unit helpers ───────────────────────────────────────────────────
 
-    def _team(self, unit_idx):
+    def _team(self, unit_idx: int) -> int:
         return 0 if unit_idx < self.team_a else 1
 
-    def _living_enemies(self, unit_idx):
+    def _living_enemies(self, unit_idx: int) -> list[int]:
         t = self._team(unit_idx)
         return [i for i in range(self.n_units) if self._team(i) != t and self.alive[i]]
 
-    def _living_allies(self, unit_idx):
-        t = self._team(unit_idx)
-        return [i for i in range(self.n_units) if self._team(i) == t and self.alive[i] and i != unit_idx]
-
-    def _hex_dist(self, p1, p2):
-        return (abs(p1[0] - p2[0]) +
-                abs(p1[0] + p1[1] - p2[0] - p2[1]) +
-                abs(p1[1] - p2[1])) / 2
-
-    def _nearest_enemy(self, unit_idx):
-        enemies = self._living_enemies(unit_idx)
-        if not enemies:
-            return None
-        return min(enemies, key=lambda e: self._hex_dist(self.pos[unit_idx], self.pos[e]))
-
-    def _next_living_unit(self, from_unit):
+    def _next_living_unit(self, from_unit: int) -> int | None:
         for offset in range(1, self.n_units + 1):
-            candidate = (from_unit + offset) % self.n_units
-            if self.alive[candidate]:
-                return candidate
+            cand = (from_unit + offset) % self.n_units
+            if self.alive[cand]:
+                return cand
         return None
 
-    # ── Observations ─────────────────────────────────────────────────────────
-
-    def _get_obs(self, unit_idx):
-        """10-float ego-centric obs (identical format to single-agent env)."""
+    def _enemy_slots(self, unit_idx: int) -> list[tuple[int, int] | None]:
+        """
+        Return MAX_ENEMIES slots of (enemy_idx, dist) sorted nearest-first.
+        Slots without a living enemy are None (zero-padded in obs).
+        """
         me = self.pos[unit_idx]
-        nearest = self._nearest_enemy(unit_idx)
-
-        if nearest is not None:
-            enemy_pos = self.pos[nearest]
-            enemy_hp = self.hp[nearest]
-        else:
-            enemy_pos = me
-            enemy_hp = 0.0
-
-        rel_q = (enemy_pos[0] - me[0]) / (self.size * 2)
-        rel_r = (enemy_pos[1] - me[1]) / (self.size * 2)
-
-        directions = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]]
-        terrain_obs = []
-        for d in directions:
-            check = me + np.array(d)
-            tv = (self.terrain.get_terrain(check) - 1) / 2.0
-            if not self.terrain.is_passable(check):
-                tv = 1.0
-            terrain_obs.append(tv)
-
-        return np.array(
-            [rel_q, rel_r, self.hp[unit_idx] / 100.0, enemy_hp / 100.0] + terrain_obs,
-            dtype=np.float32,
+        enemies = sorted(
+            self._living_enemies(unit_idx),
+            key=lambda e: mech.hex_distance(me, self.pos[e]),
         )
+        slots: list[tuple[int, int] | None] = [
+            (e, mech.hex_distance(me, self.pos[e])) for e in enemies[:MAX_ENEMIES]
+        ]
+        while len(slots) < MAX_ENEMIES:
+            slots.append(None)
+        return slots
 
-    def get_global_state(self):
-        """
-        5*n_units floats — used by the MAPPO critic during training only.
-        Dead units are zeroed out. Ends with a one-hot for current_unit.
-        """
-        state = []
+    # ── Observations ──────────────────────────────────────────────────────────
+
+    def _get_obs(self, unit_idx: int) -> np.ndarray:
+        me     = self.pos[unit_idx]
+        ut     = self.unit_types[unit_idx]
+        my_max = UNIT_STATS[ut].max_hp
+
+        # Self features
+        self_feats = [self.hp[unit_idx] / my_max, mech.unit_type_norm(ut)]
+
+        # Enemy slots (MAX_ENEMIES × 5 floats, zero-padded)
+        max_range = UNIT_STATS[ut].max_range
+        enemy_feats: list[float] = []
+        for slot in self._enemy_slots(unit_idx):
+            if slot is None:
+                enemy_feats += [0.0, 0.0, 0.0, 0.0, 0.0]
+            else:
+                ei, dist = slot
+                ep       = self.pos[ei]
+                rel_q    = (ep[0] - me[0]) / (self.size * 2)
+                rel_r    = (ep[1] - me[1]) / (self.size * 2)
+                hp_norm  = self.hp[ei] / UNIT_STATS[self.unit_types[ei]].max_hp
+                ut_norm  = mech.unit_type_norm(self.unit_types[ei])
+                in_range = float(dist <= max_range)
+                enemy_feats += [rel_q, rel_r, hp_norm, ut_norm, in_range]
+
+        # Terrain: 6 ring-1 + 12 ring-2 with LOS (18 floats)
+        terrain_feats = mech.compute_terrain_obs(me, self.terrain, self.size)
+
+        return np.array(self_feats + enemy_feats + terrain_feats, dtype=np.float32)
+
+    def get_global_state(self) -> np.ndarray:
+        """MAPPO critic input — full game state, never seen by actors."""
+        current_team = self._team(self.current_unit)
+        state: list[float] = []
         for i in range(self.n_units):
+            max_hp = UNIT_STATS[self.unit_types[i]].max_hp
             if self.alive[i]:
                 state += [
                     self.pos[i][0] / self.size,
                     self.pos[i][1] / self.size,
-                    self.hp[i] / 100.0,
+                    self.hp[i] / max_hp,
                     1.0,
+                    mech.unit_type_norm(self.unit_types[i]),
+                    float(self._team(i) == current_team),
                 ]
             else:
-                state += [0.0, 0.0, 0.0, 0.0]
+                state += [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         one_hot = [0.0] * self.n_units
         one_hot[self.current_unit] = 1.0
         state += one_hot
@@ -160,19 +197,19 @@ class CivMARLEnv(gym.Env):
         super().reset(seed=seed)
         self.current_step = 0
         self.current_unit = 0
-        self.hp = [100.0] * self.n_units
+        self.hp    = [UNIT_STATS[t].max_hp for t in self.unit_types]
         self.alive = [True] * self.n_units
         self.terrain = MapManager(self.size)
 
-        occupied = []
+        occupied: list[np.ndarray] = []
 
-        def spawn():
+        def spawn() -> np.ndarray:
             while True:
                 q = self.np_random.integers(-self.size, self.size + 1)
                 r = self.np_random.integers(-self.size, self.size + 1)
                 p = np.array([q, r])
-                if (abs(q + r) <= self.size
-                        and self.terrain.is_passable([q, r])
+                if (mech.in_bounds(p, self.size)
+                        and self.terrain.is_passable(p)
                         and not any(np.array_equal(p, o) for o in occupied)):
                     return p
 
@@ -185,75 +222,82 @@ class CivMARLEnv(gym.Env):
         obs = self._get_obs(self.current_unit)
         return obs, {"current_unit": self.current_unit, "global_state": self.get_global_state()}
 
-    def step(self, action):
+    def step(self, action: int):
         cu = self.current_unit
+        ut = self.unit_types[cu]
         me = self.pos[cu]
 
         self.current_step += 1
         reward = -0.01
 
-        nearest_before = self._nearest_enemy(cu)
-        old_dist = self._hex_dist(me, self.pos[nearest_before]) if nearest_before is not None else 0
+        slots          = self._enemy_slots(cu)
+        nearest_before = slots[0]
+        old_dist       = nearest_before[1] if nearest_before is not None else 0
 
-        directions = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]]
-        dir_names  = ["+Q", "+Q-R", "-R", "-Q", "-Q+R", "+R"]
-
-        # Move (0-5)
+        # ── Move (0-5) ────────────────────────────────────────────────────────
         if 0 <= action <= 5:
-            new_pos = me + np.array(directions[action])
-            in_bounds   = abs(new_pos[0] + new_pos[1]) <= self.size and max(abs(new_pos)) <= self.size
-            passable    = self.terrain.is_passable(new_pos)
-            not_blocked = not any(
-                np.array_equal(new_pos, self.pos[i])
-                for i in range(self.n_units) if self.alive[i] and i != cu
-            )
-            if in_bounds and passable and not_blocked:
+            living_pos = [p if self.alive[i] else None for i, p in enumerate(self.pos)]
+            new_pos, reason = mech.try_move(me, action, living_pos, cu, self.terrain, self.size)
+
+            if new_pos is not None:
                 self.pos[cu] = new_pos
                 me = new_pos
-                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: MOVED {dir_names[action]} to {me}")
+                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: "
+                             f"MOVED {mech.DIR_NAMES[action]} to {me}")
             else:
                 reward -= 0.3
-                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: INVALID MOVE {dir_names[action]}")
+                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: "
+                             f"INVALID MOVE {mech.DIR_NAMES[action]} ({reason})")
 
-        # Attack (6-11)
-        elif 6 <= action <= 11:
-            target = me + np.array(directions[action - 6])
-            hit = False
-            for ei in self._living_enemies(cu):
-                if np.array_equal(target, self.pos[ei]):
-                    def_mult = self.terrain.get_combat_multiplier(self.pos[ei])
-                    dmg = 30 * self.np_random.uniform(0.8, 1.2) * def_mult
+        # ── Attack slot (6-8) ─────────────────────────────────────────────────
+        # Action 6 = attack nearest enemy, 7 = 2nd nearest, 8 = 3rd nearest.
+        # The unit must be within its max_range; otherwise a penalty applies.
+        elif 6 <= action <= 8:
+            slot_idx  = action - 6
+            slot      = slots[slot_idx]
+            max_range = UNIT_STATS[ut].max_range
+
+            if slot is None:
+                reward -= 1.0
+                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: "
+                             f"ATTACKED EMPTY SLOT {slot_idx}")
+            else:
+                ei, dist = slot
+                if dist > max_range:
+                    reward -= 0.5
+                    logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: "
+                                 f"ATTACK OUT OF RANGE (dist={dist} > {max_range})")
+                else:
+                    dmg = mech.resolve_attack(ut, self.pos[ei], self.terrain, self.np_random)
                     self.hp[ei] -= dmg
                     reward += dmg / 5.0
                     logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: "
-                          f"HIT {self.unit_labels[ei]} for {int(dmg)} (HP:{int(self.hp[ei])})")
+                                 f"HIT {self.unit_labels[ei]} for {int(dmg)} "
+                                 f"(HP:{int(self.hp[ei])})")
                     if self.hp[ei] <= 0:
                         self.alive[ei] = False
                         logging.info(f"  *** {self.unit_labels[ei]} eliminated! ***")
-                    hit = True
-                    break
-            if not hit:
-                reward -= 1.0
-                logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: ATTACKED EMPTY HEX")
 
-        # Wait (12)
-        elif action == 12:
+        # ── Wait (9) ──────────────────────────────────────────────────────────
+        elif action == 9:
             logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: WAITED")
-            # Heal
-            old_hp = self.hp[cu]
-            self.hp[cu] = min(self.hp[cu] + 5.0, 100.0)  # Cap at 100 HP
-            actual_heal = self.hp[cu] - old_hp
-            logging.info(f"Step {self.current_step} [{self.unit_labels[cu]}]: HEALED for {actual_heal:.1f} (HP:{int(self.hp[cu])})")
-        # Distance shaping toward nearest living enemy
-        nearest_after = self._nearest_enemy(cu)
-        if nearest_after is not None and nearest_before is not None:
-            new_dist = self._hex_dist(self.pos[cu], self.pos[nearest_after])
+            # heal
+            self.hp[cu] += 5
+            if self.hp[cu] > UNIT_STATS[ut].max_hp:
+                self.hp[cu] = UNIT_STATS[ut].max_hp
+
+        # ── Distance shaping toward nearest living enemy ───────────────────────
+        # Recompute slots after potential position change
+        slots_after   = self._enemy_slots(cu)
+        nearest_after = slots_after[0]
+        if nearest_before is not None and nearest_after is not None:
+            new_dist = mech.hex_distance(self.pos[cu], self.pos[nearest_after[0]])
             if new_dist < old_dist:
                 reward += 0.1
             elif new_dist > old_dist:
                 reward -= 0.1
 
-        # Termination: one team fully eliminated
+        # ── Termination ───────────────────────────────────────────────────────
         a_alive = any(self.alive[i] for i in range(self.team_a))
         b_alive = any(self.alive[i] for i in range(self.team_a, self.n_units))
         terminated = not a_alive or not b_alive
@@ -271,7 +315,7 @@ class CivMARLEnv(gym.Env):
         next_unit = self._next_living_unit(cu)
         self.current_unit = next_unit if next_unit is not None else cu
 
-        obs = self._get_obs(self.current_unit)
+        obs  = self._get_obs(self.current_unit)
         info = {"current_unit": self.current_unit, "global_state": self.get_global_state()}
         return obs, float(reward), terminated, truncated, info
 
@@ -287,7 +331,7 @@ class CivMARLEnv(gym.Env):
             pygame.init()
             pygame.display.set_caption(f"Civ {self.team_a}v{self.team_b} MAPPO")
             self.window = pygame.display.set_mode((self.screen_size, self.screen_size))
-            self.clock = pygame.time.Clock()
+            self.clock  = pygame.time.Clock()
 
         canvas = pygame.Surface((self.screen_size, self.screen_size))
         canvas.fill((30, 30, 30))
@@ -300,7 +344,7 @@ class CivMARLEnv(gym.Env):
 
                     for i in range(self.n_units):
                         if self.alive[i] and np.array_equal([q, r], self.pos[i]):
-                            color = self.TEAM_COLORS[self._team(i)][i % 2]
+                            color = self.TEAM_COLORS[self._team(i)][i % 3]
 
                     pts = [
                         (cx + self.hex_radius * math.cos(math.pi / 3 * k),
@@ -312,20 +356,44 @@ class CivMARLEnv(gym.Env):
 
         if not pygame.font.get_init():
             pygame.font.init()
-        font_sm = pygame.font.SysFont("Arial", 13, bold=True)
-        bw, bh = 38, 5
+        font_sm = pygame.font.SysFont("Arial", 12, bold=True)
+        bw, bh  = 40, 5
 
         for i in range(self.n_units):
             if not self.alive[i]:
                 continue
             cx, cy = self._hex_to_pixel(self.pos[i][0], self.pos[i][1])
-            bx, by = cx - bw // 2, cy - self.hex_radius - 12
+
+            # ── Unit-type overlay (drawn after all hexes so nothing overdaws it) ──
+            if self.unit_types[i] == UnitType.ARCHER:
+                # Archers: white circle outline
+                pygame.draw.circle(canvas, (255, 255, 255), (cx, cy),
+                                   int(self.hex_radius * 0.45), 2)
+            else:
+                # Warriors: small white square
+                sq = int(self.hex_radius * 0.35)
+                pygame.draw.rect(canvas, (255, 255, 255),
+                                 (cx - sq, cy - sq, sq * 2, sq * 2), 2)
+
+            # ── Active-unit indicator: bright yellow border ────────────────────
+            if i == self.current_unit:
+                pts = [
+                    (cx + self.hex_radius * math.cos(math.pi / 3 * k),
+                     cy + self.hex_radius * math.sin(math.pi / 3 * k))
+                    for k in range(6)
+                ]
+                pygame.draw.polygon(canvas, (255, 230, 0), pts, 2)
+
+            # ── HP bar ────────────────────────────────────────────────────────
+            bx, by = cx - bw // 2, cy - self.hex_radius - 14
+            max_hp = UNIT_STATS[self.unit_types[i]].max_hp
             pygame.draw.rect(canvas, (180, 0, 0), (bx, by, bw, bh))
-            pygame.draw.rect(canvas, (0, 200, 0), (bx, by, int(bw * max(0, self.hp[i]) / 100), bh))
+            pygame.draw.rect(canvas, (0, 200, 0),
+                             (bx, by, int(bw * max(0, self.hp[i]) / max_hp), bh))
             canvas.blit(font_sm.render(self.unit_labels[i], True, (255, 255, 255)), (bx, by - 14))
 
         font = pygame.font.SysFont("Arial", 13, bold=True)
-        hps = "  ".join(
+        hps  = "  ".join(
             f"{self.unit_labels[i]}:{int(self.hp[i]) if self.alive[i] else 'X'}"
             for i in range(self.n_units)
         )

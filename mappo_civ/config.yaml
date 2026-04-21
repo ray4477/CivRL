@@ -4,8 +4,14 @@
 #   3v2  →  team_a: 3, team_b: 2
 #   3v3  →  team_a: 3, team_b: 3
 scenario:
-  team_a: 2        # units on team A (indices 0 .. team_a-1)
-  team_b: 2        # units on team B (indices team_a .. team_a+team_b-1)
+  # List unit types per team — team size is implicit from the list length.
+  # Valid types: warrior, archer
+  # Examples:
+  #   2v2 warriors:          [warrior, warrior] vs [warrior, warrior]
+  #   warrior+archer vs 2:   [warrior, archer]  vs [warrior, warrior]
+  #   3v2:                   [warrior, warrior, archer] vs [warrior, archer]
+  team_a: [warrior, warrior, archer]
+  team_b: [warrior, warrior, archer]
   map_size: 5      # hex grid radius
   max_steps: 400   # episode truncation
 
@@ -26,8 +32,8 @@ training:
 
 # ── Network architecture ─────────────────────────────────────────────────────
 network:
-  actor_hidden: [256, 256]   # takes local obs  (10 floats)
-  critic_hidden: [256, 256]  # takes global state (5 * n_units floats)
+  actor_hidden: [256, 256]   # takes local obs  (35 floats)
+  critic_hidden: [256, 256]  # takes global state (6 * n_units + n_units floats)
 
 # ── Logging / checkpointing ──────────────────────────────────────────────────
 logging:

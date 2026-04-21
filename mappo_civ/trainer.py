@@ -101,6 +101,14 @@ class MAPPOTrainer:
 
     def load(self, path: str):
         ckpt = torch.load(path, map_location=self.device)
-        self.actor.load_state_dict(ckpt["actor"])
-        self.critic.load_state_dict(ckpt["critic"])
-        print(f"Loaded ← {path}")
+        try:
+            self.actor.load_state_dict(ckpt["actor"])
+            self.critic.load_state_dict(ckpt["critic"])
+            print(f"Loaded ← {path}")
+        except RuntimeError as e:
+            raise RuntimeError(
+                f"Architecture mismatch loading '{path}'.\n"
+                f"This usually means obs_dim or action_dim changed since the checkpoint was saved.\n"
+                f"Delete the checkpoint and retrain from scratch.\n"
+                f"Original error: {e}"
+            ) from None

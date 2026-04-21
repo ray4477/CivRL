@@ -36,7 +36,7 @@ class ActorNet(nn.Module):
     Identical input/output to the single-agent PPO policy so weights can be transferred.
     """
 
-    def __init__(self, obs_dim: int = 10, action_dim: int = 13, hidden: list[int] = None):
+    def __init__(self, obs_dim: int = 35, action_dim: int = 10, hidden: list[int] = None):
         super().__init__()
         hidden = hidden or [256, 256]
         # Small output gain → near-uniform initial distribution (better exploration)

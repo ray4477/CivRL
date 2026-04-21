@@ -53,14 +53,16 @@ def main():
         max_steps=sc["max_steps"],
         render_mode=None,
     )
-    n_units = sc["team_a"] + sc["team_b"]
-    global_dim = 5 * n_units
+    # Derive dims from the env so config changes propagate automatically
+    obs_dim    = env.observation_space.shape[0]   # 11 (10 base + unit_type_norm)
+    global_dim = env.global_state_dim              # 6*n_units + n_units
+    n_units    = env.n_units
 
-    print(f"Scenario: {sc['team_a']}v{sc['team_b']}  |  "
-          f"obs_dim=10  global_dim={global_dim}  n_units={n_units}")
+    print(f"Scenario: {sc['team_a']} vs {sc['team_b']}  |  "
+          f"obs_dim={obs_dim}  global_dim={global_dim}  n_units={n_units}")
 
     # ── Networks ──────────────────────────────────────────────────────────────
-    actor  = ActorNet(obs_dim=10, action_dim=13, hidden=net["actor_hidden"]).to(device)
+    actor  = ActorNet(obs_dim=obs_dim, action_dim=env.action_space.n, hidden=net["actor_hidden"]).to(device)
     critic = CriticNet(global_state_dim=global_dim, hidden=net["critic_hidden"]).to(device)
 
     trainer = MAPPOTrainer(
@@ -85,7 +87,7 @@ def main():
     # ── Buffer ────────────────────────────────────────────────────────────────
     buffer = RolloutBuffer(
         n_steps=tr["n_steps"],
-        obs_dim=10,
+        obs_dim=obs_dim,
         global_dim=global_dim,
         device=device,
     )
