@@ -17,7 +17,7 @@ scenario:
 
 # ── Training ────────────────────────────────────────────────────────────────
 training:
-  total_timesteps: 1_500_000
+  total_timesteps: 2_000_000
   n_steps: 4096      # rollout length before each PPO update
   n_epochs: 10       # gradient epochs per rollout
   batch_size: 256    # minibatch size within each epoch

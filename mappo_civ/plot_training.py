@@ -5,6 +5,7 @@ Usage:
     uv run python plot_training.py
     uv run python plot_training.py --metrics checkpoints/metrics.pkl
     uv run python plot_training.py --save training_curves.png
+    uv run python plot_training.py --save-individual   # saves each plot to images/
 """
 
 import argparse
@@ -41,9 +42,10 @@ def rolling_win_rate(winners: list, window: int = 50) -> tuple[np.ndarray, np.nd
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--metrics", default=os.path.join(HERE, "checkpoints", "metrics.pkl"))
-    parser.add_argument("--save",    default=None, help="Save figure to this path instead of showing")
-    parser.add_argument("--smooth",  type=int, default=20, help="Smoothing window")
+    parser.add_argument("--metrics",        default=os.path.join(HERE, "checkpoints", "metrics.pkl"))
+    parser.add_argument("--save",           default=None, help="Save combined figure to this path instead of showing")
+    parser.add_argument("--save-individual", action="store_true", help="Save each plot as a separate PNG in images/")
+    parser.add_argument("--smooth",         type=int, default=20, help="Smoothing window")
     args = parser.parse_args()
 
     from metrics import TrainingMetrics
@@ -123,11 +125,103 @@ def main():
     ax7.set_ylabel("Team B episode reward")
     ax7.set_title("Reward Scatter (blue=A wins, red=B wins)")
 
+    if args.save_individual:
+        _save_individual(m, ts, ts_up, args.smooth)
+
     if args.save:
         plt.savefig(args.save, dpi=150)
         print(f"Saved → {args.save}")
-    else:
+    elif not args.save_individual:
         plt.show()
+
+    plt.close("all")
+
+
+def _save_individual(m, ts, ts_up, smooth_window: int):
+    images_dir = os.path.join(HERE, "images")
+    os.makedirs(images_dir, exist_ok=True)
+
+    plots = [
+        ("ep_reward",    _plot_ep_reward),
+        ("win_rate",     _plot_win_rate),
+        ("ep_length",    _plot_ep_length),
+        ("actor_loss",   _plot_actor_loss),
+        ("critic_loss",  _plot_critic_loss),
+        ("entropy",      _plot_entropy),
+        ("reward_scatter", _plot_reward_scatter),
+    ]
+
+    for name, fn in plots:
+        fig, ax = plt.subplots(figsize=(7, 4), tight_layout=True)
+        fn(ax, m, ts, ts_up, smooth_window)
+        path = os.path.join(images_dir, f"{name}.png")
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        print(f"Saved → {path}")
+
+
+def _plot_ep_reward(ax, m, ts, ts_up, sw):
+    ax.plot(ts, smooth(m.ep_reward_a, sw), color="steelblue", label="Team A (smooth)")
+    ax.plot(ts, smooth(m.ep_reward_b, sw), color="tomato",    label="Team B (smooth)")
+    ax.plot(ts, m.ep_reward_a, alpha=0.2, color="steelblue")
+    ax.plot(ts, m.ep_reward_b, alpha=0.2, color="tomato")
+    ax.axhline(0, color="gray", lw=0.5, ls="--")
+    ax.set_title("Episode Reward per Team")
+    ax.set_xlabel("Timestep")
+    ax.legend()
+
+
+def _plot_win_rate(ax, m, ts, ts_up, sw):
+    ep_idx, wr = rolling_win_rate(m.winners, window=50)
+    if len(wr):
+        ax.plot(ep_idx, wr, color="steelblue")
+        ax.axhline(0.5, color="gray", lw=0.8, ls="--")
+        ax.fill_between(ep_idx, 0.5, wr, where=wr >= 0.5, alpha=0.2, color="steelblue", label="A ahead")
+        ax.fill_between(ep_idx, wr, 0.5, where=wr <  0.5, alpha=0.2, color="tomato",    label="B ahead")
+    ax.set_ylim(0, 1)
+    ax.set_title("Team A Win Rate (rolling 50)")
+    ax.set_xlabel("Episode")
+    ax.legend(fontsize=8)
+
+
+def _plot_ep_length(ax, m, ts, ts_up, sw):
+    ax.plot(ts, smooth(m.ep_lengths, sw), color="orchid")
+    ax.plot(ts, m.ep_lengths, alpha=0.15, color="orchid")
+    ax.set_title("Episode Length")
+    ax.set_xlabel("Timestep")
+
+
+def _plot_actor_loss(ax, m, ts, ts_up, sw):
+    ax.plot(ts_up, smooth(m.actor_loss_a, sw), color="steelblue", label="A")
+    ax.plot(ts_up, smooth(m.actor_loss_b, sw), color="tomato",    label="B")
+    ax.set_title("Actor Loss (PPO surrogate)")
+    ax.set_xlabel("Timestep")
+    ax.legend()
+
+
+def _plot_critic_loss(ax, m, ts, ts_up, sw):
+    ax.plot(ts_up, smooth(m.critic_loss_a, sw), color="steelblue", label="A")
+    ax.plot(ts_up, smooth(m.critic_loss_b, sw), color="tomato",    label="B")
+    ax.set_title("Critic Loss (MSE vs returns)")
+    ax.set_xlabel("Timestep")
+    ax.legend()
+
+
+def _plot_entropy(ax, m, ts, ts_up, sw):
+    ax.plot(ts_up, smooth(m.entropy_a, sw), color="steelblue", label="A")
+    ax.plot(ts_up, smooth(m.entropy_b, sw), color="tomato",    label="B")
+    ax.set_title("Policy Entropy")
+    ax.set_xlabel("Timestep")
+    ax.legend()
+
+
+def _plot_reward_scatter(ax, m, ts, ts_up, sw):
+    colors = ["steelblue" if w == 0 else "tomato" if w == 1 else "gray" for w in m.winners]
+    ax.scatter(m.ep_reward_a, m.ep_reward_b, c=colors, alpha=0.3, s=10)
+    ax.axline((0, 0), slope=1, color="gray", lw=0.8, ls="--")
+    ax.set_xlabel("Team A episode reward")
+    ax.set_ylabel("Team B episode reward")
+    ax.set_title("Reward Scatter (blue=A wins, red=B wins)")
 
 
 if __name__ == "__main__":
